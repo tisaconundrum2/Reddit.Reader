@@ -53,7 +53,10 @@ jobs:
             cp output/catalog.json deploy/catalog.json
           fi
 
-          # MP3s are served directly from UploadThing — no need to deploy them
+          # MP3 files
+          if ls output/*.mp3 2>/dev/null; then
+            cp output/*.mp3 deploy/
+          fi
 
       # ── 3. Deploy directly to GitHub Pages via the Actions API ────────────
       #   Using upload-pages-artifact + deploy-pages bypasses the automatic
