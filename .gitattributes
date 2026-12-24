@@ -1,3 +1,1 @@
-# MP3s are generated assets and should be stored as LFS pointers.
-output/*.mp3 filter=lfs diff=lfs merge=lfs -text
-Reddit.Reader.Builder/output/*.mp3 filter=lfs diff=lfs merge=lfs -text
+# MP3s stored as regular git objects (LFS budget exceeded).
