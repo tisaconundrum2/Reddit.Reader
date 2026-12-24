@@ -7,6 +7,7 @@ public sealed class Worker(
     IRedditService redditService,
     ITextCleaningService cleaningService,
     ITtsService ttsService,
+    IUploadService uploadService,
     IRssFeedService rssFeedService,
     ICatalogService catalogService,
     IConfiguration config,
@@ -123,9 +124,13 @@ public sealed class Worker(
             {
                 var ttsText = $"{item.Post.Title}.\n\n{item.CleanedText}";
                 item.Mp3File = await ttsService.GenerateMp3Async(item.Post.PostId, ttsText, null, ct);
-                item.Mp3Url = string.IsNullOrWhiteSpace(feedBaseUrl)
-                    ? item.Mp3File.Name
-                    : $"{feedBaseUrl.TrimEnd('/')}/{item.Mp3File.Name}";
+
+                // Upload to UploadThing if configured, otherwise fall back to feed base URL
+                var uploadedUrl = await uploadService.UploadAsync(item.Mp3File, "audio/mpeg", ct);
+                item.Mp3Url = uploadedUrl
+                    ?? (string.IsNullOrWhiteSpace(feedBaseUrl)
+                        ? item.Mp3File.Name
+                        : $"{feedBaseUrl.TrimEnd('/')}/{item.Mp3File.Name}");
             }
             catch (Exception ex)
             {
@@ -143,7 +148,7 @@ public sealed class Worker(
         {
             try
             {
-                await rssFeedService.AddEpisodeAsync(item.Post, item.Mp3File!, ct);
+                await rssFeedService.AddEpisodeAsync(item.Post, item.Mp3Url!, ct);
             }
             catch (Exception ex)
             {

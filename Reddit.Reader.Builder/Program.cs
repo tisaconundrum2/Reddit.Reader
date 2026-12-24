@@ -24,9 +24,10 @@ builder.Services.ConfigureHttpClientDefaults(b => b
 // builder.Services.AddSingleton<IRedditService, RedditService>();
 builder.Services.AddSingleton<IRedditService, RapidApiRedditService>();
 builder.Services.AddSingleton<ITextCleaningService, TextCleaningService>();
-builder.Services.AddSingleton<ITtsService, TtsService>();
+builder.Services.AddSingleton<ITtsService, GeminiTtsService>();
 builder.Services.AddSingleton<IRssFeedService, RssFeedService>();
 builder.Services.AddSingleton<ICatalogService, CatalogService>();
+builder.Services.AddSingleton<IUploadService, UploadThingService>();
 
 builder.Services.AddHostedService<Worker>();
 

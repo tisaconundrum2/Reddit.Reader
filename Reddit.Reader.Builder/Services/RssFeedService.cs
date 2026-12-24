@@ -12,13 +12,9 @@ public sealed class RssFeedService(
     private const string FeedLanguage = "en";
     private const string FeedLink = "https://tisaconundrum2.github.io/Reddit.Reader";
 
-    public Task AddEpisodeAsync(RedditPost post, FileInfo mp3File, CancellationToken ct = default)
+    public Task AddEpisodeAsync(RedditPost post, string mp3Url, CancellationToken ct = default)
     {
         var feedFile = config["Pipeline:FeedFile"] ?? "feed-0001.xml";
-        var feedBaseUrl = config["Pipeline:FeedBaseUrl"] ?? string.Empty;
-        var downloadUrl = string.IsNullOrWhiteSpace(feedBaseUrl)
-            ? mp3File.Name
-            : $"{feedBaseUrl.TrimEnd('/')}/{mp3File.Name}";
 
         var doc = LoadOrCreateFeed(feedFile);
         var channel = doc.Root!.Element("channel")!;
@@ -44,7 +40,7 @@ public sealed class RssFeedService(
             new XElement("description", description),
             new XElement("pubDate", pubDate),
             new XElement("enclosure",
-                new XAttribute("url", downloadUrl),
+                new XAttribute("url", mp3Url),
                 new XAttribute("length", "0"),
                 new XAttribute("type", "audio/mpeg"))
         );

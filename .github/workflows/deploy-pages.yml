@@ -28,14 +28,12 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      # ── 1. Checkout the latest commit on the branch (with LFS) ──────────
       #   The pipeline commits new output *after* head_sha, so we need the
       #   branch tip rather than the commit that started the pipeline.
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_branch || github.ref }}
-          lfs: true
 
       # ── 2. Assemble the deploy directory ─────────────────────────────────
       - name: Assemble deploy directory
@@ -55,10 +53,7 @@ jobs:
             cp output/catalog.json deploy/catalog.json
           fi
 
-          # MP3 files (LFS-tracked; actual bytes pulled by checkout lfs:true)
-          if ls output/*.mp3 2>/dev/null; then
-            cp output/*.mp3 deploy/
-          fi
+          # MP3s are served directly from UploadThing — no need to deploy them
 
       # ── 3. Deploy directly to GitHub Pages via the Actions API ────────────
       #   Using upload-pages-artifact + deploy-pages bypasses the automatic

@@ -15,15 +15,14 @@ jobs:
     env:
       RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      UPLOADTHING_TOKEN: ${{ secrets.UPLOADTHING_TOKEN }}
 
     steps:
       # ── 1. Checkout ──────────────────────────────────────────────────────────
-      # LFS is enabled so existing MP3s are pulled as real bytes, not pointers.
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          lfs: true
 
       # ── 2. Set up .NET 10 ────────────────────────────────────────────────────
       - name: Set up .NET 10
@@ -31,37 +30,7 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      # ── 3. Set up Docker Buildx (required for GHA layer cache) ───────────────
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      # ── 4. Build and start the Kokoro TTS sidecar ────────────────────────────
-      # Layers are cached in GitHub Actions cache keyed to the Dockerfile and
-      # requirements.txt, so subsequent runs skip the heavy PyTorch download.
-      - name: Build Kokoro TTS image
-        uses: docker/build-push-action@v6
-        with:
-          context: ./Kokoro-TTS
-          tags: kokoro-tts:latest
-          load: true
-          cache-from: type=gha,scope=kokoro-tts
-          cache-to: type=gha,mode=max,scope=kokoro-tts
-
-      - name: Start Kokoro TTS container
-        run: |
-          docker run -d --name kokoro -p 5000:5000 kokoro-tts
-          echo "Waiting for Kokoro TTS to be ready..."
-          timeout 120 bash -c '
-            until curl -sf -X POST http://localhost:5000/tts \
-              -H "Content-Type: application/json" \
-              -d "{\"text\":\"ready\",\"voice\":\"af_heart\",\"speed\":1.0}" \
-              -o /dev/null; do
-              sleep 5
-            done
-          '
-          echo "Kokoro TTS is ready."
-
-      # ── 4b. Install ffmpeg (cached) ─────────────────────────────────
+      # ── 3. Install ffmpeg (needed for Gemini TTS PCM→MP3 conversion) ────────
       - name: Setup FFmpeg
         uses: federicocarboni/setup-ffmpeg@v3.1
 
@@ -85,28 +54,20 @@ jobs:
           Pipeline__OutputDir: ${{ github.workspace }}/output
           Pipeline__SeedCatalogOnly: "false"
           Pipeline__FeedFile: ${{ github.workspace }}/output/feed-0001.xml
-          Pipeline__FeedBaseUrl: https://tisaconundrum2.github.io/Reddit.Reader
           Pipeline__PostLimit: ${{ vars.POST_LIMIT || '50' }}
-          KokoroTts__BaseUrl: http://localhost:5000
-          KokoroTts__Voice: af_heart
-          KokoroTts__Speed: "1.0"
+          GeminiTts__Voice: Charon
+          GeminiTts__Model: gemini-2.5-flash-preview-tts
           RapidApi__Host: reddit3.p.rapidapi.com
         run: |
           mkdir -p ${{ github.workspace }}/output
           dotnet run --no-launch-profile
 
-      # ── 6. Stop the TTS sidecar ───────────────────────────────────────────────
-      - name: Stop Kokoro TTS container
-        if: always()
-        run: docker stop kokoro && docker rm kokoro || true
-
-      # ── 7. Commit output back to the repo ─────────────────────────────────────
+      # ── 6. Commit output back to the repo ─────────────────────────────────────
       - name: Commit pipeline output
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add output/
-          git add -f output/*.mp3 2>/dev/null || true
+          git add output/catalog.json output/feed-0001.xml output/seen_ids.json
           git diff --cached --quiet \
             && echo "No changes to commit." \
             || git commit -m "chore: update feed, catalog, and seen IDs [skip ci]"

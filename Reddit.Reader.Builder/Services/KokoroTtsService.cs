@@ -3,10 +3,10 @@ using Reddit.Reader.Builder.Models;
 
 namespace Reddit.Reader.Builder.Services;
 
-public sealed class TtsService(
+public sealed class KokoroTtsService(
     IHttpClientFactory httpClientFactory,
     IConfiguration config,
-    ILogger<TtsService> logger) : ITtsService
+    ILogger<KokoroTtsService> logger) : ITtsService
 {
     public async Task<FileInfo> GenerateMp3Async(string postId, string text, string? voice = null, CancellationToken ct = default)
     {
