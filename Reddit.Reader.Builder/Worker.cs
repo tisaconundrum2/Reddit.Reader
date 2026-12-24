@@ -125,8 +125,17 @@ public sealed class Worker(
                 var ttsText = $"{item.Post.Title}.\n\n{item.CleanedText}";
                 item.Mp3File = await ttsService.GenerateMp3Async(item.Post.PostId, ttsText, null, ct);
 
-                // Upload to UploadThing if configured, otherwise fall back to feed base URL
-                var uploadedUrl = await uploadService.UploadAsync(item.Mp3File, "audio/mpeg", ct);
+                // Try UploadThing; fall back to feed base URL on failure
+                string? uploadedUrl = null;
+                try
+                {
+                    uploadedUrl = await uploadService.UploadAsync(item.Mp3File, "audio/mpeg", ct);
+                }
+                catch (Exception uploadEx)
+                {
+                    logger.LogWarning(uploadEx, "  [upload] Failed for {PostId}, falling back to feed base URL", item.Post.PostId);
+                }
+
                 item.Mp3Url = uploadedUrl
                     ?? (string.IsNullOrWhiteSpace(feedBaseUrl)
                         ? item.Mp3File.Name
