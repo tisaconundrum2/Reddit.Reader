@@ -41,6 +41,7 @@ public sealed class Worker(
 
             await CleanPostsAsync(stoppingToken);
             await GenerateTtsAsync(stoppingToken);
+            await uploadService.CleanupOldFilesAsync(keepCount: 600, ct: stoppingToken);
             await UpdateRssFeedAsync(stoppingToken);
             await RecordToCatalogAsync(stoppingToken);
         }

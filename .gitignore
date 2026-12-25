@@ -283,3 +283,6 @@ __marimo__/
 .streamlit/secrets.toml
 Reddit.Reader.Builder/appsettings.Production.json
 
+# MP3s are hosted on UploadThing, not in the repo
+output/*.mp3
+

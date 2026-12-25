@@ -1,6 +1,7 @@
-using System.Security.Cryptography;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Reddit.Reader.Builder.Services;
 
@@ -9,10 +10,11 @@ public sealed class UploadThingService : IUploadService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<UploadThingService> _logger;
 
-    // Decoded from the base64 UPLOADTHING_TOKEN env var
     private readonly string? _apiKey;
     private readonly string? _appId;
     private readonly string? _region;
+
+    private const string ApiBase = "https://api.uploadthing.com";
 
     public UploadThingService(
         IHttpClientFactory httpClientFactory,
@@ -43,120 +45,181 @@ public sealed class UploadThingService : IUploadService
 
     public async Task<string?> UploadAsync(FileInfo file, string contentType = "audio/mpeg", CancellationToken ct = default)
     {
-        if (_apiKey is null || _appId is null || _region is null)
+        if (_apiKey is null || _appId is null)
             return null;
 
-        var fileKey = GenerateFileKey(_appId);
-        var ingestBase = $"https://{_region}.ingest.uploadthing.com/{fileKey}";
-        var signedUrl = GenerateSignedUrl(ingestBase, _apiKey, _appId, file.Name, file.Length, contentType);
+        using var client = CreateAuthenticatedClient();
 
-        using var client = _httpClientFactory.CreateClient();
-        using var content = new MultipartFormDataContent();
-        await using var stream = file.OpenRead();
-        content.Add(new StreamContent(stream), "file", file.Name);
-
-        using var request = new HttpRequestMessage(HttpMethod.Put, signedUrl) { Content = content };
-        request.Headers.TryAddWithoutValidation("Range", "bytes=0-");
-
-        _logger.LogInformation("[upload] Uploading {File} ({Bytes} bytes)...", file.Name, file.Length);
-        var response = await client.SendAsync(request, ct);
-        response.EnsureSuccessStatusCode();
-
-        var body = await response.Content.ReadAsStringAsync(ct);
-        using var result = JsonDocument.Parse(body);
-
-        if (result.RootElement.TryGetProperty("ufsUrl", out var ufsUrl))
+        // Step 1: Request presigned URL
+        var prepareBody = new
         {
-            var url = ufsUrl.GetString()!;
-            _logger.LogInformation("[upload] {File} -> {Url}", file.Name, url);
-            return url;
+            files = new[]
+            {
+                new { name = file.Name, size = file.Length, type = contentType }
+            },
+            acl = "public-read",
+            contentDisposition = "inline"
+        };
+
+        _logger.LogInformation("[upload] Preparing upload for {File} ({Bytes} bytes)...", file.Name, file.Length);
+        var prepareResponse = await client.PostAsJsonAsync($"{ApiBase}/v6/prepareUpload", prepareBody, ct);
+
+        if (!prepareResponse.IsSuccessStatusCode)
+        {
+            var err = await prepareResponse.Content.ReadAsStringAsync(ct);
+            _logger.LogError("[upload] prepareUpload failed ({Status}): {Err}", (int)prepareResponse.StatusCode, err);
+            return null;
         }
 
-        _logger.LogWarning("[upload] No ufsUrl in response for {File}: {Body}", file.Name, body);
+        var prepareResult = await prepareResponse.Content.ReadFromJsonAsync<PrepareUploadResponse[]>(ct);
+        var upload = prepareResult?.FirstOrDefault();
+
+        if (upload?.PresignedUrl is null)
+        {
+            _logger.LogWarning("[upload] No presigned URL returned for {File}", file.Name);
+            return null;
+        }
+
+        // Step 2: PUT file to presigned URL
+        await using var stream = file.OpenRead();
+        using var putContent = new StreamContent(stream);
+        putContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+
+        using var putRequest = new HttpRequestMessage(HttpMethod.Put, upload.PresignedUrl)
+        {
+            Content = putContent
+        };
+
+        var putResponse = await client.SendAsync(putRequest, ct);
+
+        if (!putResponse.IsSuccessStatusCode)
+        {
+            var err = await putResponse.Content.ReadAsStringAsync(ct);
+            _logger.LogError("[upload] PUT failed ({Status}): {Err}", (int)putResponse.StatusCode, err);
+            return null;
+        }
+
+        // Step 3: Poll for completion
+        var fileUrl = await PollForCompletionAsync(client, upload.Key!, ct);
+
+        if (fileUrl is not null)
+            _logger.LogInformation("[upload] {File} -> {Url}", file.Name, fileUrl);
+        else
+            _logger.LogWarning("[upload] Upload completed but no URL returned for {File}", file.Name);
+
+        return fileUrl;
+    }
+
+    /// <summary>
+    /// Delete oldest files to stay within storage budget (keeps newest <paramref name="keepCount"/> files).
+    /// </summary>
+    public async Task CleanupOldFilesAsync(int keepCount = 600, CancellationToken ct = default)
+    {
+        if (_apiKey is null) return;
+
+        using var client = CreateAuthenticatedClient();
+
+        var listResponse = await client.PostAsJsonAsync($"{ApiBase}/v6/listFiles", new { limit = 1000 }, ct);
+        if (!listResponse.IsSuccessStatusCode)
+        {
+            _logger.LogWarning("[upload-cleanup] listFiles failed ({Status})", (int)listResponse.StatusCode);
+            return;
+        }
+
+        var listResult = await listResponse.Content.ReadFromJsonAsync<ListFilesResponse>(ct);
+        var files = listResult?.Files ?? [];
+
+        if (files.Count <= keepCount)
+        {
+            _logger.LogInformation("[upload-cleanup] {Count} files stored, under limit of {Keep}. No cleanup needed.",
+                files.Count, keepCount);
+            return;
+        }
+
+        var toDelete = files
+            .OrderBy(f => f.UploadedAt)
+            .Take(files.Count - keepCount)
+            .Select(f => f.Key!)
+            .Where(k => k is not null)
+            .ToList();
+
+        if (toDelete.Count == 0) return;
+
+        _logger.LogInformation("[upload-cleanup] Deleting {Count} oldest files...", toDelete.Count);
+
+        var deleteResponse = await client.PostAsJsonAsync($"{ApiBase}/v6/deleteFiles",
+            new { fileKeys = toDelete }, ct);
+
+        if (deleteResponse.IsSuccessStatusCode)
+            _logger.LogInformation("[upload-cleanup] Deleted {Count} files.", toDelete.Count);
+        else
+            _logger.LogWarning("[upload-cleanup] deleteFiles failed ({Status})", (int)deleteResponse.StatusCode);
+    }
+
+    private async Task<string?> PollForCompletionAsync(HttpClient client, string fileKey, CancellationToken ct)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            await Task.Delay(2000, ct);
+
+            var pollResponse = await client.GetAsync($"{ApiBase}/v6/pollUpload/{fileKey}", ct);
+            if (!pollResponse.IsSuccessStatusCode) continue;
+
+            var body = await pollResponse.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+
+            if (doc.RootElement.TryGetProperty("fileData", out var fileData))
+            {
+                if (fileData.TryGetProperty("ufsUrl", out var ufsUrl))
+                    return ufsUrl.GetString();
+                if (fileData.TryGetProperty("url", out var url))
+                    return url.GetString();
+            }
+        }
+
         return null;
     }
 
-    // ── Key generation (matches UploadThing's Sqids-based scheme) ─────────
-
-    private static string GenerateFileKey(string appId)
+    private HttpClient CreateAuthenticatedClient()
     {
-        var alphabet = Shuffle(SqidsAlphabet, appId);
-        var encodedAppId = SqidsEncode(alphabet, 12, (ulong)Math.Abs(Djb2(appId)));
-        var fileSeed = Convert.ToBase64String(Guid.NewGuid().ToByteArray())
-            .Replace('+', '-').Replace('/', '_').TrimEnd('=');
-        return encodedAppId + fileSeed;
+        var client = _httpClientFactory.CreateClient();
+        client.DefaultRequestHeaders.TryAddWithoutValidation("x-uploadthing-api-key", _apiKey);
+        return client;
     }
+}
 
-    private static string GenerateSignedUrl(
-        string baseUrl, string apiKey, string appId,
-        string fileName, long fileSize, string fileType)
-    {
-        var expires = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds();
-        var sb = new StringBuilder(baseUrl);
-        sb.Append("?expires=").Append(expires);
-        sb.Append("&x-ut-identifier=").Append(Uri.EscapeDataString(appId));
-        sb.Append("&x-ut-file-name=").Append(Uri.EscapeDataString(fileName));
-        sb.Append("&x-ut-file-size=").Append(fileSize);
-        sb.Append("&x-ut-file-type=").Append(Uri.EscapeDataString(fileType));
-        sb.Append("&x-ut-content-disposition=inline");
-        sb.Append("&x-ut-acl=public-read");
+internal sealed class PrepareUploadResponse
+{
+    [JsonPropertyName("presignedUrl")]
+    public string? PresignedUrl { get; set; }
 
-        var url = sb.ToString();
-        var sig = HmacSha256Hex(apiKey, url);
-        return $"{url}&signature=hmac-sha256={sig}";
-    }
+    [JsonPropertyName("key")]
+    public string? Key { get; set; }
 
-    private static string HmacSha256Hex(string key, string data)
-    {
-        var hash = HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(data));
-        return Convert.ToHexStringLower(hash);
-    }
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+}
 
-    // ── Minimal Sqids implementation (encode a single number) ─────────────
+internal sealed class ListFilesResponse
+{
+    [JsonPropertyName("files")]
+    public List<UploadedFile> Files { get; set; } = [];
 
-    private const string SqidsAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    [JsonPropertyName("hasMore")]
+    public bool HasMore { get; set; }
+}
 
-    private static long Djb2(string s)
-    {
-        long h = 5381;
-        for (var i = s.Length - 1; i >= 0; i--)
-        {
-            h = (h * 33) ^ s[i];
-            h &= 0xFFFFFFFF;
-        }
-        h = (h & 0xBFFFFFFF) | ((h >> 1) & 0x40000000);
-        if (h >= 0x80000000) h -= 0x100000000;
-        return h;
-    }
+internal sealed class UploadedFile
+{
+    [JsonPropertyName("key")]
+    public string? Key { get; set; }
 
-    private static string Shuffle(string input, string seed)
-    {
-        var chars = input.ToCharArray();
-        var seedNum = Djb2(seed);
-        for (var i = 0; i < chars.Length; i++)
-        {
-            var j = (int)(((seedNum % (i + 1)) + i) % chars.Length);
-            (chars[i], chars[j]) = (chars[j], chars[i]);
-        }
-        return new string(chars);
-    }
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
 
-    private static string SqidsEncode(string alphabet, int minLength, ulong number)
-    {
-        var result = new StringBuilder();
-        var alpha = alphabet.ToCharArray();
-        var len = (ulong)alpha.Length;
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
 
-        do
-        {
-            result.Insert(0, alpha[number % len]);
-            number /= len;
-        } while (number > 0);
-
-        // Pad to minLength using the alphabet
-        while (result.Length < minLength)
-            result.Insert(0, alpha[0]);
-
-        return result.ToString();
-    }
+    [JsonPropertyName("uploadedAt")]
+    public long UploadedAt { get; set; }
 }
