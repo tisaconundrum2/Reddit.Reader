@@ -52,6 +52,27 @@ public sealed class RssFeedService(
         return Task.CompletedTask;
     }
 
+    public Task RemoveEpisodesAsync(IReadOnlyCollection<string> fileKeys, CancellationToken ct = default)
+    {
+        var feedFile = config["Pipeline:FeedFile"] ?? "feed-0001.xml";
+        if (fileKeys.Count == 0 || !File.Exists(feedFile))
+            return Task.CompletedTask;
+
+        var keys = fileKeys.ToHashSet();
+        var doc = XDocument.Load(feedFile);
+        var stale = doc.Root!.Element("channel")!.Elements("item")
+            .Where(i => i.Element("enclosure")?.Attribute("url")?.Value is { } url
+                        && keys.Contains(url[(url.LastIndexOf('/') + 1)..]))
+            .ToList();
+
+        foreach (var item in stale)
+            item.Remove();
+
+        doc.Save(feedFile);
+        logger.LogInformation("[rss] Removed {Count} episode(s) whose audio was deleted.", stale.Count);
+        return Task.CompletedTask;
+    }
+
     private static XDocument LoadOrCreateFeed(string path)
     {
         if (File.Exists(path))

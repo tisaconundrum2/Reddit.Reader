@@ -8,7 +8,7 @@ public interface IUploadService
     Task<string?> UploadAsync(FileInfo file, string contentType = "audio/mpeg", CancellationToken ct = default);
 
     /// <summary>
-    /// Delete oldest files to stay within storage budget.
+    /// Deletes the oldest files until storage is under budget. Returns the deleted file keys.
     /// </summary>
-    Task CleanupOldFilesAsync(int keepCount = 600, CancellationToken ct = default);
+    Task<IReadOnlyList<string>> CleanupOldFilesAsync(CancellationToken ct = default);
 }

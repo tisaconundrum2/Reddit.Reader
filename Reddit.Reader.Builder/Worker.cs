@@ -41,9 +41,11 @@ public sealed class Worker(
 
             await CleanPostsAsync(stoppingToken);
             await GenerateTtsAsync(stoppingToken);
-            await uploadService.CleanupOldFilesAsync(keepCount: 600, ct: stoppingToken);
             await UpdateRssFeedAsync(stoppingToken);
             await RecordToCatalogAsync(stoppingToken);
+
+            var deletedKeys = await uploadService.CleanupOldFilesAsync(stoppingToken);
+            await rssFeedService.RemoveEpisodesAsync(deletedKeys.ToList(), stoppingToken);
         }
         finally
         {
@@ -100,7 +102,7 @@ public sealed class Worker(
     {
         logger.LogInformation("=== Step 2: Clean posts ===");
 
-        foreach (var item in _items.Where(i => !i.Failed))
+        await ForEachParallelAsync(async item =>
         {
             try
             {
@@ -111,43 +113,46 @@ public sealed class Worker(
                 logger.LogError(ex, "  [clean] FAILED for {PostId}", item.Post.PostId);
                 item.Failed = true;
             }
-        }
+        });
     }
 
     private async Task GenerateTtsAsync(CancellationToken ct)
     {
-        logger.LogInformation("=== Step 3: Generate TTS ===");
-        var feedBaseUrl = config["Pipeline:FeedBaseUrl"] ?? string.Empty;
+        logger.LogInformation("=== Step 3: Generate TTS + upload ===");
 
-        foreach (var item in _items.Where(i => !i.Failed))
+        await ForEachParallelAsync(async item =>
         {
             try
             {
                 var ttsText = $"{item.Post.Title}.\n\n{item.CleanedText}";
                 item.Mp3File = await ttsService.GenerateMp3Async(item.Post.PostId, ttsText, null, ct);
 
-                // Try UploadThing; fall back to feed base URL on failure
-                string? uploadedUrl = null;
-                try
-                {
-                    uploadedUrl = await uploadService.UploadAsync(item.Mp3File, "audio/mpeg", ct);
-                }
-                catch (Exception uploadEx)
-                {
-                    logger.LogWarning(uploadEx, "  [upload] Failed for {PostId}, falling back to feed base URL", item.Post.PostId);
-                }
-
-                item.Mp3Url = uploadedUrl
-                    ?? (string.IsNullOrWhiteSpace(feedBaseUrl)
-                        ? item.Mp3File.Name
-                        : $"{feedBaseUrl.TrimEnd('/')}/{item.Mp3File.Name}");
+                // Only publish episodes whose audio actually made it to UploadThing.
+                item.Mp3Url = await uploadService.UploadAsync(item.Mp3File, "audio/mpeg", ct)
+                    ?? throw new InvalidOperationException("Upload to UploadThing failed.");
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "  [tts] FAILED for {PostId}", item.Post.PostId);
+                logger.LogError(ex, "  [tts/upload] FAILED for {PostId}", item.Post.PostId);
                 item.Failed = true;
             }
-        }
+        });
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> for every non-failed item concurrently, capped by Pipeline:MaxConcurrency.
+    /// </summary>
+    private async Task ForEachParallelAsync(Func<PipelineItem, Task> work)
+    {
+        var maxConcurrency = int.TryParse(config["Pipeline:MaxConcurrency"], out var mc) && mc > 0 ? mc : 4;
+        using var gate = new SemaphoreSlim(maxConcurrency);
+
+        await Task.WhenAll(_items.Where(i => !i.Failed).Select(async item =>
+        {
+            await gate.WaitAsync();
+            try { await work(item); }
+            finally { gate.Release(); }
+        }));
     }
 
     private async Task UpdateRssFeedAsync(CancellationToken ct)

@@ -142,9 +142,11 @@ public sealed class GeminiTtsService(
                 logger.LogError("[gemini-tts] API error {Status} (attempt {Attempt}): {Body}",
                     (int)response.StatusCode, attempt + 1, errorBody);
 
-                if ((int)response.StatusCode >= 500 && attempt < 2)
+                var status = (int)response.StatusCode;
+                if ((status >= 500 || status == 429) && attempt < 2)
                 {
-                    await Task.Delay(1000 * (attempt + 1), ct);
+                    // Rate limits are likely when running in parallel; back off longer for 429s.
+                    await Task.Delay((status == 429 ? 15000 : 1000) * (attempt + 1), ct);
                     continue;
                 }
 
